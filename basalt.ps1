@@ -148,10 +148,18 @@ function Sync-Configs {
     if (-not (Test-Path -LiteralPath $ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null }
     foreach ($f in @(Get-ChildItem -LiteralPath $source -Filter '*.json' -File)) {
         $dest = Join-Path $ConfigDir $f.Name
-        if (-not (Test-Path -LiteralPath $dest -PathType Leaf) -or
-            (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash) {
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
             Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
+            continue
         }
+        if ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash) { continue }
+        # A destination newer than the source is a local edit: keep it and say
+        # so, rather than silently clobbering it with the launcher's copy.
+        if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -gt $f.LastWriteTimeUtc) {
+            Out-Warn "Keeping local edit: configs\$($f.Name) is newer than the launcher source; edit the source or delete the local file to re-sync."
+            continue
+        }
+        Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
     }
 }
 

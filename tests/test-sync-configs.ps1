@@ -56,6 +56,12 @@ try {
     $r = Invoke-List
     Assert ((Test-Path -LiteralPath $destDual) -and ((Get-Content -LiteralPath $destDual -Raw) -match '300000')) 'changed source config is re-synced'
 
+    # 8: a newer same-name local edit is kept, not clobbered by the source
+    Start-Sleep -Milliseconds 1100
+    Write-Fixture $destDual 'Muse-Glimmer-1.5-30B-NVFP4.basalt' 250000
+    $r = Invoke-List
+    Assert ((Test-Path -LiteralPath $destDual) -and ((Get-Content -LiteralPath $destDual -Raw) -match '250000')) 'newer local edit survives sync'
+
     # 5: destination-only files survive (local experiment + runtime totals)
     New-Item -ItemType Directory -Path (Join-Path $Repo 'configs') -Force | Out-Null
     Write-Fixture (Join-Path $Repo 'configs\local-only.json') 'Local-1B-NVFP4.basalt' 8192
