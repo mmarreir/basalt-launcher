@@ -914,14 +914,72 @@ function Show-UpgradeStatus {
     return $true
 }
 
+function Invoke-FastForward {
+    # Fast-forward only; never creates a merge commit.
+    param([string]$Repo, [string]$Upstream)
+    $r = Invoke-Git $Repo @('merge', '--ff-only', $Upstream)
+    if ($r.Code -ne 0) {
+        Out-UpgradeText "  Fast-forward failed for $Repo; leaving it as-is." -Color Yellow
+        return $false
+    }
+    return $true
+}
+
+function Test-LauncherDrift {
+    # The installed script differs from the repo's copy (or is missing).
+    # Running from the repo itself compares a file to itself: no drift.
+    $path = Get-LauncherRepoPath
+    if ($null -eq $path) { return $false }
+    foreach ($name in @('basalt.ps1', 'basalt.cmd')) {
+        $src = Join-Path $path $name
+        $dst = Join-Path $Here $name
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { continue }
+        if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) { return $true }
+        if ((Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath $dst).Hash) { return $true }
+    }
+    return $false
+}
+
+function Install-LauncherFromRepo {
+    # Reinstall the script (and the .cmd shim) from the repo working tree,
+    # then regenerate the engine's configs from the repo's source.
+    $path = Get-LauncherRepoPath
+    if ($null -eq $path) { return $false }
+    foreach ($name in @('basalt.ps1', 'basalt.cmd')) {
+        $src = Join-Path $path $name
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            Copy-Item -LiteralPath $src -Destination (Join-Path $Here $name) -Force
+        }
+    }
+    Sync-Configs
+    return $true
+}
+
 function Invoke-LauncherUpgrade {
     param([switch]$CheckOnly)
     $path = Get-LauncherRepoPath
-    if ($null -eq $path) { Out-Dim 'Launcher: no basalt-launcher checkout beside the engine repo; skipping.'; return }
+    if ($null -eq $path) { Out-UpgradeText 'Launcher: no basalt-launcher checkout beside the engine repo; skipping.' -Color DarkGray; return }
     $info = Get-RepoUpgradeInfo $path 'Launcher'
-    if ($null -eq $info) { return }
-    if (-not (Show-UpgradeStatus 'Launcher' $info $path)) { return }
-    # Apply half (fast-forward + reinstall) lands in the next task.
+    $reinstalled = $false
+    if ($null -ne $info -and (Show-UpgradeStatus 'Launcher' $info $path) -and -not $CheckOnly) {
+        if (-not (Test-CleanTree $path)) {
+            Out-UpgradeText '  Launcher working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
+        } elseif (Confirm-Upgrade "Fast-forward $path ($($info.Branch)) to $($info.Upstream) ($($info.Behind) new commits)?") {
+            if (Invoke-FastForward $path $info.Upstream) {
+                Out-UpgradeText "  Launcher fast-forwarded to $($info.Upstream); reinstalling the installed launcher."
+                Install-LauncherFromRepo
+                $reinstalled = $true
+            }
+        }
+    }
+    # Drift check always runs, unless the fast-forward just reinstalled.
+    if (-not $reinstalled -and (Test-LauncherDrift)) {
+        if ($CheckOnly) {
+            Out-UpgradeText '  Installed launcher differs from the repo (run without --check-only to reinstall).' -Color Yellow
+        } elseif (Confirm-Upgrade 'Installed launcher differs from the repo. Reinstall basalt.ps1 and basalt.cmd from the repo?') {
+            Install-LauncherFromRepo
+        }
+    }
 }
 
 function Invoke-EngineUpgrade {

@@ -107,6 +107,55 @@ try {
     } finally { $env:Path = $savedPath }
     Assert ($LASTEXITCODE -eq 2 -and ($out -join "`n") -match 'git') 'git missing exits 2 with a git message'
 
+    # --- Task 2: launcher apply (ff + drift reinstall) ---
+    # Baseline: both repos up to date, basalt.ps1 tracked in the launcher repo.
+    & git -C $launcher merge --ff-only -q origin/main
+    & git -C $engine merge --ff-only -q dunkman/ampere-sm86
+    Copy-Item -LiteralPath (Join-Path $LauncherRoot 'basalt.ps1') -Destination (Join-Path $launcher 'basalt.ps1') -Force
+    & git -C $launcher add basalt.ps1
+    & git -C $launcher commit -q -m 'track basalt.ps1'
+    & git -C $launcher push -q origin main
+
+    function Invoke-UpgradeInteractive([string[]]$Answers) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $out = $Answers | & powershell -NoProfile -File (Join-Path $installed 'basalt.ps1') upgrade 2>&1 } finally { $ErrorActionPreference = $prev }
+        return @{ Code = $LASTEXITCODE; Text = ($out -join "`n") }
+    }
+
+    # 5: drift is detected and reinstalled on yes
+    Add-Content -LiteralPath (Join-Path $launcher 'basalt.ps1') -Value '# fixture marker'
+    $r = Invoke-UpgradeInteractive @('y')
+    Assert ($r.Code -eq 0 -and (Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'drift reinstalls on yes'
+    # Commit the marker so later tests start from a clean, up-to-date repo.
+    & git -C $launcher add basalt.ps1
+    & git -C $launcher commit -q -m 'fixture marker'
+    & git -C $launcher push -q origin main
+
+    # 6: no drift -> no reinstall prompt, nothing changes
+    $before = (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash
+    $r = Invoke-UpgradeInteractive @()
+    Assert ($r.Code -eq 0 -and (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash -eq $before -and $r.Text -notmatch 'Reinstall') 'no drift: no reinstall prompt'
+
+    # 7: behind + clean -> ff + reinstall on yes
+    Push-SecondCommit $originBare 'main' 'launcher: third remote commit'
+    $r = Invoke-UpgradeInteractive @('y')
+    Assert ($r.Code -eq 0 -and (& git -C $launcher rev-parse HEAD).Trim() -eq (& git -C $launcher rev-parse origin/main).Trim()) 'behind + clean fast-forwards on yes'
+    Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'ff reinstalls the installed script'
+
+    # 8: behind + dirty -> ff refused, drift still offered
+    Push-SecondCommit $originBare 'main' 'launcher: fourth remote commit'
+    Add-Content -LiteralPath (Join-Path $launcher 'README.md') -Value 'dirty edit'
+    Add-Content -LiteralPath (Join-Path $launcher 'basalt.ps1') -Value '# fixture marker 2'
+    $headBefore = (& git -C $launcher rev-parse HEAD).Trim()
+    $r = Invoke-UpgradeInteractive @('y')
+    Assert ((& git -C $launcher rev-parse HEAD).Trim() -eq $headBefore) 'behind + dirty refuses the fast-forward'
+    Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'behind + dirty still reinstalls on drift'
+
+    # 9: running from the repo itself does not crash
+    $null = powershell -NoProfile -File (Join-Path $launcher 'basalt.ps1') upgrade --check-only 2>&1
+    Assert ($LASTEXITCODE -eq 0) 'run from the repo itself exits 0'
+
     $env:BASALT_CONFIGS = $savedEnv
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
