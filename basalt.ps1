@@ -840,8 +840,10 @@ function Get-UpstreamState {
 }
 
 function Test-CleanTree {
+    # Only tracked-file modifications block a fast-forward; untracked files
+    # (installed launcher copies, model packs) never do.
     param([string]$Repo)
-    $r = Invoke-Git $Repo @('status', '--porcelain')
+    $r = Invoke-Git $Repo @('status', '--porcelain', '--untracked-files=no')
     return $r.Code -eq 0 -and @($r.Output).Count -eq 0
 }
 
@@ -982,12 +984,105 @@ function Invoke-LauncherUpgrade {
     }
 }
 
+function Get-RebuildNeeded {
+    # 'rebuild' when the new commits touch C++/CUDA or build files, 'restart'
+    # when they touch only the Python server, 'none' otherwise.
+    param([string[]]$ChangedPaths)
+    foreach ($p in $ChangedPaths) {
+        if ($p -match '^(src|include|cmake)/' -or $p -eq 'CMakeLists.txt') { return 'rebuild' }
+    }
+    foreach ($p in $ChangedPaths) {
+        if ($p.StartsWith('serve/')) { return 'restart' }
+    }
+    return 'none'
+}
+
+function Get-BuildJobCount {
+    # At most 75% of the logical threads, always leaving at least 2 free
+    # (minimum 1) so the machine stays usable while it builds.
+    $threads = [Environment]::ProcessorCount
+    return [Math]::Max(1, [Math]::Min($threads - 2, [Math]::Floor($threads * 0.75)))
+}
+
+function Get-VsDevCmdPath {
+    $vswhere = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($install -and (Test-Path -LiteralPath (Join-Path $install 'Common7\Tools\VsDevCmd.bat') -PathType Leaf)) {
+            return Join-Path $install 'Common7\Tools\VsDevCmd.bat'
+        }
+    }
+    $fallback = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat'
+    if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    return $null
+}
+
+function Get-RebuildCommands {
+    # Print the copy-pasteable rebuild block: cd, VS environment, configure
+    # (from build/CMakeCache.txt when present), build, then restart hints.
+    param([string]$Repo)
+    Out-UpgradeText ''
+    Out-UpgradeText 'Rebuild needed:'
+    Out-UpgradeText "  cd $Repo"
+    $vs = Get-VsDevCmdPath
+    if ($null -ne $vs) {
+        Out-UpgradeText ('  $vs = "' + $vs + '"')
+        Out-UpgradeText '  cmd /c "`"$vs`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {'
+        Out-UpgradeText '      if ($_ -match ''^([^=]+)=(.*)$'') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }'
+        Out-UpgradeText '  }'
+    } else {
+        Out-UpgradeText '  (open a Developer PowerShell for VS 2022 instead - Ninja needs the Visual Studio environment)'
+    }
+    $buildType = 'Release'; $cc = '86'; $models = 'all'
+    $cache = Join-Path $Repo 'build\CMakeCache.txt'
+    if (Test-Path -LiteralPath $cache -PathType Leaf) {
+        $text = Get-Content -LiteralPath $cache -Raw
+        if ($text -match '(?m)^CMAKE_BUILD_TYPE:[^=]*=(.+)$') { $buildType = $Matches[1].Trim() }
+        if ($text -match '(?m)^CMAKE_CUDA_ARCHITECTURES:[^=]*=(.+)$') { $cc = $Matches[1].Trim() }
+        if ($text -match '(?m)^BASALT_MODELS:[^=]*=(.+)$') { $models = $Matches[1].Trim() }
+    }
+    Out-UpgradeText "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=$buildType -DCMAKE_CUDA_ARCHITECTURES=$cc `"-DBASALT_MODELS=$models`""
+    Out-UpgradeText "  cmake --build build -j$(Get-BuildJobCount)"
+    Out-UpgradeText '  (stop the server first - Windows locks bin\basalt.exe while it is running)'
+    if (Test-Path -LiteralPath $ServerFile -PathType Leaf) {
+        try {
+            $state = Get-Content -LiteralPath $ServerFile -Raw | ConvertFrom-Json
+            $file = Split-Path -Leaf ([string]$state.config)
+            if ($file) {
+                Out-UpgradeText '  Restart with the previous config:'
+                Out-UpgradeText '  basalt stop'
+                Out-UpgradeText "  basalt default $file"
+                Out-UpgradeText '  basalt start'
+            }
+        } catch { }
+    }
+}
+
+function Show-EngineUpgradeHint {
+    param([string]$Need)
+    switch ($Need) {
+        'rebuild' { Get-RebuildCommands $Repo }
+        'restart' { Out-UpgradeText '  No rebuild needed - restart the server to pick up the Python-side changes.' -Color Yellow }
+        default { Out-UpgradeText '  No rebuild or restart needed.' -Color Green }
+    }
+}
+
 function Invoke-EngineUpgrade {
     param([switch]$CheckOnly)
     $info = Get-RepoUpgradeInfo $Repo 'Engine'
     if ($null -eq $info) { return }
     if (-not (Show-UpgradeStatus 'Engine' $info $Repo)) { return }
-    # Apply half (fast-forward + rebuild hint) lands in the next task.
+    $old = (Invoke-Git $Repo @('rev-parse', 'HEAD')).Output[0]
+    $need = Get-RebuildNeeded @((Invoke-Git $Repo @('diff', '--name-only', "$old..$($info.Upstream)")).Output)
+    if ($CheckOnly) { Show-EngineUpgradeHint $need; return }
+    if (-not (Test-CleanTree $Repo)) {
+        Out-UpgradeText '  Engine working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
+        Show-EngineUpgradeHint $need
+        return
+    }
+    if (-not (Confirm-Upgrade "Fast-forward $Repo ($($info.Branch)) to $($info.Upstream) ($($info.Behind) new commits)?")) { return }
+    if (-not (Invoke-FastForward $Repo $info.Upstream)) { return }
+    Show-EngineUpgradeHint $need
 }
 
 function Invoke-Upgrade {

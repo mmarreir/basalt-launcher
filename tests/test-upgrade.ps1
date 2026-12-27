@@ -156,6 +156,66 @@ try {
     $null = powershell -NoProfile -File (Join-Path $launcher 'basalt.ps1') upgrade --check-only 2>&1
     Assert ($LASTEXITCODE -eq 0) 'run from the repo itself exits 0'
 
+    # --- Task 3: engine apply (ff + rebuild hint) ---
+    # Clean baseline for the engine tests: discard Task 2's dirty edits.
+    & git -C $launcher checkout -- README.md basalt.ps1
+    Copy-Item -LiteralPath (Join-Path $launcher 'basalt.ps1') -Destination (Join-Path $installed 'basalt.ps1') -Force
+    & git -C $launcher merge --ff-only -q origin/main
+
+    function Push-EngineCommit($Bare, $Branch, $RelativePath, $Message) {
+        $clone = Join-Path $env:TEMP ("basalt-upgrade-eng-" + [guid]::NewGuid().ToString('N'))
+        & git clone -q -b $Branch $Bare $clone
+        $dest = Join-Path $clone $RelativePath
+        $parent = Split-Path -Parent $dest
+        if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        Set-Content -LiteralPath $dest -Value $Message -Encoding UTF8
+        & git -C $clone add $RelativePath
+        & git -C $clone commit -q -m $Message
+        & git -C $clone push -q origin $Branch
+        Remove-Item -LiteralPath $clone -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # 10: src/ change -> check-only prints the build block, applies nothing
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'src/foo.cpp' 'engine: kernel tweak'
+    $headE = (& git -C $engine rev-parse HEAD).Trim()
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'rebuild' -and $r.Text -match 'cmake -S \. -B build' -and $r.Text -match 'cmake --build build -j\d+') 'engine src change: check-only prints rebuild block'
+    Assert ((& git -C $engine rev-parse HEAD).Trim() -eq $headE) 'engine check-only applies nothing'
+    $threads = [Environment]::ProcessorCount
+    $jobs = [Math]::Max(1, [Math]::Min($threads - 2, [Math]::Floor($threads * 0.75)))
+    Assert ($r.Text -match "cmake --build build -j$jobs") "build -j follows the thread-count formula ($jobs of $threads)"
+
+    # 11: piped y fast-forwards the engine
+    $r = Invoke-UpgradeInteractive @('y')
+    Assert ($r.Code -eq 0 -and (& git -C $engine rev-parse HEAD).Trim() -eq (& git -C $engine rev-parse dunkman/ampere-sm86).Trim()) 'engine behind + clean fast-forwards on yes'
+
+    # 12: serve/-only change -> restart hint, no build block
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'serve/api.py' 'engine: python tweak'
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Text -match 'restart' -and $r.Text -notmatch 'cmake --build') 'serve-only change: restart hint, no build block'
+    & git -C $engine merge --ff-only -q dunkman/ampere-sm86
+
+    # 13: docs-only change -> no rebuild, no restart
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'docs/note.md' 'engine: docs tweak'
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Text -match 'no rebuild' -and $r.Text -notmatch 'cmake --build') 'docs-only change: no rebuild or restart'
+    & git -C $engine merge --ff-only -q dunkman/ampere-sm86
+
+    # 14: no CMakeCache -> default configure flags
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'src/bar.cpp' 'engine: another kernel tweak'
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Text -match '-DCMAKE_BUILD_TYPE=Release' -and $r.Text -match '-DCMAKE_CUDA_ARCHITECTURES=86' -and $r.Text -match '-DBASALT_MODELS=all') 'no CMakeCache: default configure flags'
+    & git -C $engine merge --ff-only -q dunkman/ampere-sm86
+
+    # 15: CMakeCache present -> its flags are used in the build block
+    $buildDir = Join-Path $engine 'build'
+    New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+    @('CMAKE_BUILD_TYPE:STRING=Release', 'CMAKE_CUDA_ARCHITECTURES:UNINITIALIZED=86', 'BASALT_MODELS:STRING=museglimmer;qwen4exp;mistral5') | Set-Content -LiteralPath (Join-Path $buildDir 'CMakeCache.txt') -Encoding UTF8
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'src/baz.cpp' 'engine: third kernel tweak'
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Text -match [regex]::Escape('-DBASALT_MODELS=museglimmer;qwen4exp;mistral5') -and $r.Text -match '-DCMAKE_CUDA_ARCHITECTURES=86') 'CMakeCache flags are used in the build block'
+    Remove-Item -LiteralPath $buildDir -Recurse -Force
+
     $env:BASALT_CONFIGS = $savedEnv
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
