@@ -892,7 +892,12 @@ function Get-RepoUpgradeInfo {
         Out-UpgradeText "${Label}: could not fetch $($state.Remote) (offline? check network). Skipping." -Color Yellow
         return $null
     }
-    return Get-UpstreamState $Path
+    $fresh = Get-UpstreamState $Path
+    if ($null -ne $fresh.Reason) {
+        Out-UpgradeText "$Label ($Path): $($fresh.Reason) after fetching $($state.Remote)." -Color Yellow
+        return $null
+    }
+    return $fresh
 }
 
 function Show-UpgradeStatus {

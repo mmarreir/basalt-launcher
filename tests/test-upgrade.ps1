@@ -222,9 +222,12 @@ try {
     Add-Content -LiteralPath (Join-Path $installed 'basalt.ps1') -Value '# stale installed copy'
     $headL = (& git -C $launcher rev-parse HEAD).Trim()
     $headE = (& git -C $engine rev-parse HEAD).Trim()
+    $staleHash = (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash
     $r = Invoke-Upgrade @('--check-only')
     Assert ($r.Code -eq 0 -and $r.Text -match 'launcher: e2e remote commit' -and $r.Text -match 'engine: e2e docs commit') 'end-to-end check-only summarizes both repos'
     Assert ((& git -C $launcher rev-parse HEAD).Trim() -eq $headL -and (& git -C $engine rev-parse HEAD).Trim() -eq $headE) 'end-to-end check-only applies nothing'
+    Assert ((Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash -eq $staleHash) 'end-to-end check-only leaves the drifted installed script unchanged'
+    Assert ($r.Text -notmatch '\[Y/n\]') 'check-only never prompts'
     $r = Invoke-UpgradeInteractive @('y', 'y')
     Assert ($r.Code -eq 0 -and (& git -C $launcher rev-parse HEAD).Trim() -eq (& git -C $launcher rev-parse origin/main).Trim() -and (& git -C $engine rev-parse HEAD).Trim() -eq (& git -C $engine rev-parse dunkman/ampere-sm86).Trim()) 'end-to-end: two yes answers fast-forward both repos'
     Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'end-to-end: installed script matches the repo after upgrade'
