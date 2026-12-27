@@ -34,6 +34,7 @@ basalt stop                             stop the server started by basalt start
 basalt status                           show the started server and its health
 basalt default [model context|--clear]  show or set the default config for start
 basalt list                             list available configs
+basalt upgrade [--check-only]           check for new commits, summarize, fast-forward if wanted
 basalt help                             show help
 basalt <engine args...>                 pass through to bin\basalt.exe (serve, generate, --version, ...)
 ```
@@ -54,15 +55,33 @@ The canonical configs live in this repo under `configs/` and are tracked here.
 On every run, the launcher syncs missing or changed `*.json` files from its
 config source into `<repo>\configs\` (where `basalt.exe` expects them and
 their `../models/…` paths resolve). The source is, first hit wins:
-`$env:BASALT_CONFIGS`, then the `configs\` bundled next to `basalt.ps1`, then
-a `basalt-launcher\configs\` checkout beside the engine repo. Sync never
-deletes files in `<repo>\configs\` and never touches the server's
-`*.totals*.json` writes, so local experiments survive. Edit configs here,
+`$env:BASALT_CONFIGS`, then a `basalt-launcher\configs\` checkout beside the
+engine repo, then the `configs\` bundled next to `basalt.ps1` (fallback only
+for installs with no adjacent repo). The checkout is the unique source of
+truth, so the bundled copy never shadows it. Sync never deletes files in
+`<repo>\configs\` and never touches the server's `*.totals*.json` writes, but
+a same-name file there is regenerated from the source. Edit configs here,
 not in the engine checkout.
 
 Shipped configs: Muse Glimmer 400k (GPU 0 and GPU 1), Qwen4 NVFP4 400k
 (GPU 1), dual Muse+Qwen 400k in both GPU orders, and Mistral 5 Nano 350k
 (single GPU 1 and GPU 1 + GPU 0 peer).
+
+## Upgrade
+
+`basalt upgrade` checks the launcher repo and the engine checkout for new
+commits on their current branch's upstream, fetches only that upstream's
+remote, and summarizes what is new. It fast-forwards only when you answer
+yes; `--check-only` previews without prompting or applying anything.
+
+The launcher part fast-forwards the repo and reinstalls the installed
+`basalt.ps1`/`basalt.cmd` from it (the installed script is also reinstalled
+when it drifts from the repo, even when nothing new is upstream). The engine
+part is pull-only: it fast-forwards the checkout and then prints the rebuild
+or restart commands when the new commits need them — a rebuild block when
+C++/CUDA or build files changed, a restart note for Python-only (`serve/`)
+changes, and nothing for docs-only changes. It never rebuilds or restarts the
+server itself; stop the server first if the printed build block applies.
 
 ## Config selection
 

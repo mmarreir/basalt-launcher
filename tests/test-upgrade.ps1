@@ -216,6 +216,25 @@ try {
     Assert ($r.Text -match [regex]::Escape('-DBASALT_MODELS=museglimmer;qwen4exp;mistral5') -and $r.Text -match '-DCMAKE_CUDA_ARCHITECTURES=86') 'CMakeCache flags are used in the build block'
     Remove-Item -LiteralPath $buildDir -Recurse -Force
 
+    # --- Task 4: end-to-end (both behind, installed drifted) ---
+    Push-SecondCommit $originBare 'main' 'launcher: e2e remote commit'
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'docs/e2e.md' 'engine: e2e docs commit'
+    Add-Content -LiteralPath (Join-Path $installed 'basalt.ps1') -Value '# stale installed copy'
+    $headL = (& git -C $launcher rev-parse HEAD).Trim()
+    $headE = (& git -C $engine rev-parse HEAD).Trim()
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'launcher: e2e remote commit' -and $r.Text -match 'engine: e2e docs commit') 'end-to-end check-only summarizes both repos'
+    Assert ((& git -C $launcher rev-parse HEAD).Trim() -eq $headL -and (& git -C $engine rev-parse HEAD).Trim() -eq $headE) 'end-to-end check-only applies nothing'
+    $r = Invoke-UpgradeInteractive @('y', 'y')
+    Assert ($r.Code -eq 0 -and (& git -C $launcher rev-parse HEAD).Trim() -eq (& git -C $launcher rev-parse origin/main).Trim() -and (& git -C $engine rev-parse HEAD).Trim() -eq (& git -C $engine rev-parse dunkman/ampere-sm86).Trim()) 'end-to-end: two yes answers fast-forward both repos'
+    Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'end-to-end: installed script matches the repo after upgrade'
+
+    # help lists upgrade
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $out = & powershell -NoProfile -File (Join-Path $installed 'basalt.ps1') help 2>&1 } finally { $ErrorActionPreference = $prev }
+    Assert ($LASTEXITCODE -eq 0 -and ($out -join "`n") -match 'basalt upgrade') 'help lists basalt upgrade'
+
     $env:BASALT_CONFIGS = $savedEnv
 } finally {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
