@@ -143,14 +143,14 @@ try {
     Assert ($r.Code -eq 0 -and (& git -C $launcher rev-parse HEAD).Trim() -eq (& git -C $launcher rev-parse origin/main).Trim()) 'behind + clean fast-forwards on yes'
     Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'ff reinstalls the installed script'
 
-    # 8: behind + dirty -> ff refused, drift still offered
+    # 8: behind + dirty -> cancel keeps HEAD, drift still offered
     Push-SecondCommit $originBare 'main' 'launcher: fourth remote commit'
     Add-Content -LiteralPath (Join-Path $launcher 'README.md') -Value 'dirty edit'
     Add-Content -LiteralPath (Join-Path $launcher 'basalt.ps1') -Value '# fixture marker 2'
     $headBefore = (& git -C $launcher rev-parse HEAD).Trim()
-    $r = Invoke-UpgradeInteractive @('y')
-    Assert ((& git -C $launcher rev-parse HEAD).Trim() -eq $headBefore) 'behind + dirty refuses the fast-forward'
-    Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'behind + dirty still reinstalls on drift'
+    $r = Invoke-UpgradeInteractive @('c', 'y')
+    Assert ((& git -C $launcher rev-parse HEAD).Trim() -eq $headBefore) 'behind + dirty: cancel keeps HEAD'
+    Assert ((Get-FileHash (Join-Path $launcher 'basalt.ps1')).Hash -eq (Get-FileHash (Join-Path $installed 'basalt.ps1')).Hash) 'behind + dirty: cancel still reinstalls on drift'
 
     # 9: running from the repo itself does not crash
     $null = powershell -NoProfile -File (Join-Path $launcher 'basalt.ps1') upgrade --check-only 2>&1
@@ -215,6 +215,34 @@ try {
     $r = Invoke-Upgrade @('--check-only')
     Assert ($r.Text -match [regex]::Escape('-DBASALT_MODELS=museglimmer;qwen4exp;mistral5') -and $r.Text -match '-DCMAKE_CUDA_ARCHITECTURES=86') 'CMakeCache flags are used in the build block'
     Remove-Item -LiteralPath $buildDir -Recurse -Force
+
+    # --- Dirty worktree: stash / force / cancel ---
+    # 16: dirty + stash -> ff happens, change parked in the stash
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'src/dirty1.cpp' 'engine: dirty stash commit'
+    Add-Content -LiteralPath (Join-Path $engine 'README.md') -Value 'local dirty edit'
+    $r = Invoke-UpgradeInteractive @('s', 'y')
+    Assert ($r.Code -eq 0 -and (& git -C $engine rev-parse HEAD).Trim() -eq (& git -C $engine rev-parse dunkman/ampere-sm86).Trim()) 'dirty + stash fast-forwards'
+    Assert ((Get-Content -LiteralPath (Join-Path $engine 'README.md') -Raw) -notmatch 'local dirty edit') 'dirty + stash leaves a clean tree'
+    Assert ((& git -C $engine stash list).Trim() -ne '') 'dirty + stash parks the change in the stash'
+    & git -C $engine stash clear
+
+    # 17: dirty + force + explicit yes -> ff happens, change discarded, files listed
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'src/dirty2.cpp' 'engine: dirty force commit'
+    Add-Content -LiteralPath (Join-Path $engine 'README.md') -Value 'local dirty edit 2'
+    $r = Invoke-UpgradeInteractive @('f', 'y', 'y')
+    Assert ($r.Code -eq 0 -and (& git -C $engine rev-parse HEAD).Trim() -eq (& git -C $engine rev-parse dunkman/ampere-sm86).Trim()) 'dirty + force fast-forwards'
+    Assert ((Get-Content -LiteralPath (Join-Path $engine 'README.md') -Raw) -notmatch 'local dirty edit 2') 'dirty + force discards the local change'
+    Assert ($r.Text -match 'README.md' -and $r.Text -match 'PERMANENTLY') 'force confirmation lists the files at risk'
+
+    # 18: dirty + force + decline the second confirmation -> no ff, change kept
+    Push-EngineCommit $dunkmanBare 'ampere-sm86' 'src/dirty3.cpp' 'engine: dirty decline commit'
+    Add-Content -LiteralPath (Join-Path $engine 'README.md') -Value 'local dirty edit 3'
+    $headBefore = (& git -C $engine rev-parse HEAD).Trim()
+    $r = Invoke-UpgradeInteractive @('f', 'n')
+    Assert ((& git -C $engine rev-parse HEAD).Trim() -eq $headBefore) 'dirty + declined force keeps HEAD'
+    Assert ((Get-Content -LiteralPath (Join-Path $engine 'README.md') -Raw) -match 'local dirty edit 3') 'dirty + declined force keeps the change'
+    & git -C $engine checkout -- README.md
+    & git -C $engine merge --ff-only -q dunkman/ampere-sm86
 
     # --- Task 4: end-to-end (both behind, installed drifted) ---
     Push-SecondCommit $originBare 'main' 'launcher: e2e remote commit'

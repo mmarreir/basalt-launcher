@@ -855,16 +855,71 @@ function Show-CommitSummary {
 
 function Confirm-Upgrade {
     # Yes/no prompt over Read-ConsoleLine; empty means yes, Esc/null means no.
-    param([string]$Question)
+    # -RequireExplicitYes (destructive actions) makes empty mean no, so the
+    # user must type y/yes deliberately.
+    param([string]$Question, [switch]$RequireExplicitYes)
+    $hint = if ($RequireExplicitYes) { '[y/N] (Esc cancels)' } else { '[Y/n] (Esc cancels)' }
     while ($true) {
         Out-Text ''
-        Out-Segment ("  $Question [Y/n] (Esc cancels) ") -Color Cyan
+        Out-Segment ("  $Question $hint ") -Color Cyan
         $answer = Read-ConsoleLine
         if ($null -eq $answer) { Out-Text '  Cancelled.' -Color DarkGray; return $false }
         $a = $answer.Trim().ToLowerInvariant()
-        if ($a -eq '' -or $a -eq 'y' -or $a -eq 'yes') { return $true }
-        if ($a -eq 'n' -or $a -eq 'no') { Out-Text '  Cancelled.' -Color DarkGray; return $false }
+        if ($a -eq 'y' -or $a -eq 'yes') { return $true }
+        if ($a -eq '' -and -not $RequireExplicitYes) { return $true }
+        if ($a -eq '' -or $a -eq 'n' -or $a -eq 'no') { Out-Text '  Cancelled.' -Color DarkGray; return $false }
         Out-Text '  Answer y or n.' -Color Yellow
+    }
+}
+
+function Get-DirtyFiles {
+    # Porcelain lines for tracked-file changes only (untracked files never
+    # block a fast-forward).
+    param([string]$Repo)
+    $r = Invoke-Git $Repo @('status', '--porcelain', '--untracked-files=no')
+    if ($r.Code -ne 0) { return @() }
+    return @($r.Output)
+}
+
+function Resolve-DirtyChoice {
+    # Ask how to handle a dirty worktree: stash, force, or cancel. Esc, EOF
+    # and empty all cancel.
+    while ($true) {
+        Out-Text ''
+        Out-Segment '  Worktree is dirty. [S]tash and fast-forward, [F]orce (discard local changes), [C]ancel: ' -Color Cyan
+        $answer = Read-ConsoleLine
+        if ($null -eq $answer) { Out-Text '  Cancelled.' -Color DarkGray; return 'cancel' }
+        switch ($answer.Trim().ToLowerInvariant()) {
+            { $_ -in @('s', 'stash') } { return 'stash' }
+            { $_ -in @('f', 'force') } { return 'force' }
+            { $_ -in @('c', 'cancel', '') } { Out-Text '  Cancelled.' -Color DarkGray; return 'cancel' }
+            default { Out-Text '  Answer s, f, or c.' -Color Yellow }
+        }
+    }
+}
+
+function Resolve-DirtyTree {
+    # Make a dirty repo ff-able: stash the tracked changes, or discard them
+    # under force - which first lists the files and demands an explicit y.
+    # Returns $true when the tree is clean and ready; $false on cancel or a
+    # failed operation.
+    param([string]$Repo, [string]$Label)
+    switch (Resolve-DirtyChoice) {
+        'cancel' { return $false }
+        'stash' {
+            $r = Invoke-Git $Repo @('stash', 'push', '-m', 'basalt upgrade: auto-stash before fast-forward')
+            if ($r.Code -ne 0) { Out-Text "  $Label stash failed; leaving the tree as-is." -Color Yellow; return $false }
+            Out-Text "  $Label local changes stashed (git stash list / git stash pop to restore)."
+            return $true
+        }
+        'force' {
+            Out-Text '  These uncommitted changes will be PERMANENTLY LOST:'
+            foreach ($file in (Get-DirtyFiles $Repo)) { Out-Text "    $file" }
+            if (-not (Confirm-Upgrade -Question "${Label}: discard these changes and fast-forward?" -RequireExplicitYes)) { return $false }
+            $r = Invoke-Git $Repo @('restore', '--staged', '--worktree', '.')
+            if ($r.Code -ne 0) { Out-Text "  $Label discard failed; leaving the tree as-is." -Color Yellow; return $false }
+            return $true
+        }
     }
 }
 
@@ -965,9 +1020,9 @@ function Invoke-LauncherUpgrade {
     $info = Get-RepoUpgradeInfo $path 'Launcher'
     $reinstalled = $false
     if ($null -ne $info -and (Show-UpgradeStatus 'Launcher' $info $path) -and -not $CheckOnly) {
-        if (-not (Test-CleanTree $path)) {
-            Out-Text '  Launcher working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
-        } elseif (Confirm-Upgrade "Fast-forward $path ($($info.Branch)) to $($info.Upstream) ($($info.Behind) new commits)?") {
+        $ready = $true
+        if (-not (Test-CleanTree $path)) { $ready = Resolve-DirtyTree $path 'Launcher' }
+        if ($ready -and (Confirm-Upgrade "Fast-forward $path ($($info.Branch)) to $($info.Upstream) ($($info.Behind) new commits)?")) {
             if (Invoke-FastForward $path $info.Upstream) {
                 Out-Text "  Launcher fast-forwarded to $($info.Upstream); reinstalling the installed launcher."
                 Install-LauncherFromRepo
@@ -1089,11 +1144,9 @@ function Invoke-EngineUpgrade {
     $old = (Invoke-Git $Repo @('rev-parse', 'HEAD')).Output[0]
     $need = Get-RebuildNeeded @((Invoke-Git $Repo @('diff', '--name-only', "$old..$($info.Upstream)")).Output)
     if ($CheckOnly) { Show-EngineUpgradeHint $need; return }
-    if (-not (Test-CleanTree $Repo)) {
-        Out-Text '  Engine working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
-        Show-EngineUpgradeHint $need
-        return
-    }
+    $ready = $true
+    if (-not (Test-CleanTree $Repo)) { $ready = Resolve-DirtyTree $Repo 'Engine' }
+    if (-not $ready) { Show-EngineUpgradeHint $need; return }
     if (-not (Confirm-Upgrade "Fast-forward $Repo ($($info.Branch)) to $($info.Upstream) ($($info.Behind) new commits)?")) { return }
     if (-not (Invoke-FastForward $Repo $info.Upstream)) { return }
     Show-EngineUpgradeHint $need
