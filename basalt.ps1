@@ -96,6 +96,7 @@ function Format-Context {
 function Format-ConfigLabel {
     param($Entry)
     $label = $Entry.ModelKey
+    if ($Entry.PSObject.Properties['Uncensored'] -and $Entry.Uncensored) { $label += ' uncensored' }
     if ($Entry.PSObject.Properties['Pack'] -and $Entry.Pack) { $label += " $($Entry.Pack)" }
     return ("{0} {1}" -f $label, (Format-Context $Entry.Context))
 }
@@ -112,23 +113,25 @@ function Normalize-PackKey {
     return $n
 }
 
-# Where the canonical configs live, first hit wins: $env:BASALT_CONFIGS, the
-# configs bundled next to this script, or a basalt-launcher checkout sitting
-# beside the engine repo. Null when none of them holds a *.json.
+# Where the canonical configs live, first hit wins: $env:BASALT_CONFIGS, a
+# basalt-launcher checkout sitting beside the engine repo, or the configs
+# bundled next to this script. The checkout is the unique source of truth, so
+# it outranks the bundled copy, which only serves installs with no adjacent
+# repo. Null when none of them holds a *.json.
 function Resolve-ConfigSource {
     if ($env:BASALT_CONFIGS -and (Test-Path -LiteralPath $env:BASALT_CONFIGS -PathType Container) -and
         @(Get-ChildItem -LiteralPath $env:BASALT_CONFIGS -Filter '*.json' -File -ErrorAction SilentlyContinue).Count -gt 0) {
         return $env:BASALT_CONFIGS
     }
-    $bundled = Join-Path $Here 'configs'
-    if ((Test-Path -LiteralPath $bundled -PathType Container) -and
-        @(Get-ChildItem -LiteralPath $bundled -Filter '*.json' -File -ErrorAction SilentlyContinue).Count -gt 0) {
-        return $bundled
-    }
     $sibling = Join-Path (Split-Path -Parent $Repo) 'basalt-launcher\configs'
     if ((Test-Path -LiteralPath $sibling -PathType Container) -and
         @(Get-ChildItem -LiteralPath $sibling -Filter '*.json' -File -ErrorAction SilentlyContinue).Count -gt 0) {
         return $sibling
+    }
+    $bundled = Join-Path $Here 'configs'
+    if ((Test-Path -LiteralPath $bundled -PathType Container) -and
+        @(Get-ChildItem -LiteralPath $bundled -Filter '*.json' -File -ErrorAction SilentlyContinue).Count -gt 0) {
+        return $bundled
     }
     return $null
 }
@@ -142,7 +145,7 @@ function Sync-Configs {
     if ($null -eq $source) {
         $have = (Test-Path -LiteralPath $ConfigDir -PathType Container) -and
             @(Get-ChildItem -LiteralPath $ConfigDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count -gt 0
-        if (-not $have) { Out-Warn "No config source found (BASALT_CONFIGS, tools\basalt\configs, or ..\basalt-launcher\configs) and $ConfigDir is empty." }
+        if (-not $have) { Out-Warn "No config source found (BASALT_CONFIGS, ..\basalt-launcher\configs, or tools\basalt\configs) and $ConfigDir is empty." }
         return
     }
     if (-not (Test-Path -LiteralPath $ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null }
@@ -153,12 +156,9 @@ function Sync-Configs {
             continue
         }
         if ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash) { continue }
-        # A destination newer than the source is a local edit: keep it and say
-        # so, rather than silently clobbering it with the launcher's copy.
-        if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -gt $f.LastWriteTimeUtc) {
-            Out-Warn "Keeping local edit: configs\$($f.Name) is newer than the launcher source; edit the source or delete the local file to re-sync."
-            continue
-        }
+        # The source is canonical: a differing local copy is regenerated from
+        # it, whatever its timestamp. Edit the source, not configs\, to change
+        # a config.
         Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
     }
 }
@@ -213,6 +213,7 @@ function Get-ConfigEntries {
             if ($null -ne $visionProp -and $null -ne $visionProp.Value) { $vision = [string]$visionProp.Value }
             $entries += [pscustomobject]@{
                 ModelKey = $key
+                Uncensored = ($stem -match '(?i)uncensored')
                 Pack = $pack
                 StemNorm = $stemNorm
                 ModelStem = $stem
@@ -259,6 +260,7 @@ function Format-ProfileLabel {
     for ($i = 0; $i -lt $Profile.Entries.Count; $i++) {
         $e = $Profile.Entries[$i]
         $name = $e.ModelKey
+        if ($e.PSObject.Properties['Uncensored'] -and $e.Uncensored) { $name += ' uncensored' }
         if ($e.PSObject.Properties['Pack'] -and $e.Pack) { $name += " $($e.Pack)" }
         $parts += if ($e.Gpu -ne '') { "$name gpu$($e.Gpu)" } else { $name }
     }
@@ -308,6 +310,7 @@ function Show-ConfigProfiles {
             for ($i = 0; $i -lt $p.Entries.Count; $i++) {
                 $e = $p.Entries[$i]
                 $name = $e.ModelKey
+                if ($e.PSObject.Properties['Uncensored'] -and $e.Uncensored) { $name += ' uncensored' }
                 if ($e.PSObject.Properties['Pack'] -and $e.Pack) { $name += " $($e.Pack)" }
                 if ($e.Gpu -ne '') { $parts += "$name gpu$($e.Gpu)" } else { $parts += $name }
             }
@@ -749,6 +752,32 @@ function Show-Status {
     }
 }
 
+function Show-RunningServerNote {
+    # `basalt list` only: a running server keeps the config it was started
+    # with, so a config edited or re-synced since then (e.g. a new model in
+    # the list) does not reach /v1/models until the server is stopped and
+    # started again. Say so up front instead of letting the pick hit the
+    # "already running" wall in Start-Server.
+    $state = Get-RunningState
+    if ($null -eq $state) { return }
+    $configName = if ($state.PSObject.Properties['config']) { [string]$state.config } else { '' }
+    $stale = $false
+    $configPath = if ($configName) { Join-Path $Repo $configName } else { '' }
+    if ($configPath -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+        $startedUtc = [DateTime]::MinValue
+        if ($state.PSObject.Properties['started'] -and [DateTime]::TryParse([string]$state.started, [ref]$startedUtc)) {
+            $startedUtc = $startedUtc.ToUniversalTime()
+        }
+        if ((Get-Item -LiteralPath $configPath).LastWriteTimeUtc -gt $startedUtc) { $stale = $true }
+    }
+    if ($stale) {
+        Out-Warn ("Server is running (pid {0}, {1}) with an older copy of {2}." -f $state.pid, $state.url, $configName)
+        Out-Dim 'Stop it first (basalt stop) and start again to pick up the new config.'
+    } else {
+        Out-Dim ("Server is running (pid {0}, {1}, {2}). Picking a config starts a new server - use 'basalt stop' first to change it." -f $state.pid, $state.url, $configName)
+    }
+}
+
 function Invoke-Engine {
     param([string[]]$Cli)
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Fail "basalt.exe not found at $Exe" }
@@ -766,6 +795,152 @@ function Invoke-Engine {
     exit $code
 }
 
+# --- basalt upgrade: check for new commits, summarize, ask, fast-forward ---
+
+function Out-UpgradeText {
+    # Display-only for the upgrade section: Write-Host, never Write-Output,
+    # so callers may safely capture a function's return value (an
+    # `if (-not (Show-UpgradeStatus ...))` would swallow Write-Output).
+    param([string]$Text, [string]$Color = '')
+    if ($script:UseColor -and $Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
+}
+
+function Invoke-Git {
+    # Run git in $Repo; never throws on a non-zero exit - the caller reads Code.
+    # EAP=Stop would turn git's stderr into a terminating error even under
+    # 2>&1, so the call runs under Continue and restores it after.
+    param([string]$Repo, [string[]]$Arguments)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $out = & git -C $Repo @Arguments 2>&1 } finally { $ErrorActionPreference = $prev }
+    return @{ Code = $LASTEXITCODE; Output = @($out | ForEach-Object { [string]$_ }) }
+}
+
+function Get-UpstreamState {
+    # Ahead/behind of the current branch against its @{upstream}, without
+    # fetching. Reason is $null when an upstream exists and counts are valid.
+    param([string]$Repo)
+    $up = Invoke-Git $Repo @('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}')
+    if ($up.Code -ne 0 -or @($up.Output).Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$up.Output[0])) {
+        return @{ Branch = $null; Upstream = $null; Remote = $null; Ahead = $null; Behind = $null; Reason = 'no upstream' }
+    }
+    $upstream = [string]$up.Output[0]
+    $remote = ($upstream -split '/', 2)[0]
+    $branchResult = Invoke-Git $Repo @('rev-parse', '--abbrev-ref', 'HEAD')
+    if ($branchResult.Code -ne 0 -or @($branchResult.Output).Count -eq 0) {
+        return @{ Branch = $null; Upstream = $upstream; Remote = $remote; Ahead = $null; Behind = $null; Reason = 'not a repo' }
+    }
+    $branch = [string]$branchResult.Output[0]
+    $counts = Invoke-Git $Repo @('rev-list', '--left-right', '--count', "$upstream...$branch")
+    if ($counts.Code -ne 0 -or @($counts.Output).Count -eq 0) {
+        return @{ Branch = $branch; Upstream = $upstream; Remote = $remote; Ahead = $null; Behind = $null; Reason = 'could not compare' }
+    }
+    $parts = @(($counts.Output[0] -split '\s+') | Where-Object { $_ -ne '' })
+    return @{ Branch = $branch; Upstream = $upstream; Remote = $remote; Ahead = [int]$parts[1]; Behind = [int]$parts[0]; Reason = $null }
+}
+
+function Test-CleanTree {
+    param([string]$Repo)
+    $r = Invoke-Git $Repo @('status', '--porcelain')
+    return $r.Code -eq 0 -and @($r.Output).Count -eq 0
+}
+
+function Show-CommitSummary {
+    # New commits oldest-first, capped; returns the total count.
+    param([string]$Repo, [string]$From, [string]$To, [int]$Cap = 20)
+    $log = Invoke-Git $Repo @('log', '--reverse', '--format=%h %s', "$From..$To")
+    $lines = @($log.Output)
+    foreach ($line in @($lines | Select-Object -First $Cap)) { Out-UpgradeText "  $line" }
+    if ($lines.Count -gt $Cap) { Out-UpgradeText "  ... and $($lines.Count - $Cap) more" -Color DarkGray }
+    return $lines.Count
+}
+
+function Confirm-Upgrade {
+    # Yes/no prompt over Read-ConsoleLine; empty means yes, Esc/null means no.
+    param([string]$Question)
+    while ($true) {
+        Out-UpgradeText ''
+        Out-Segment ("  $Question [Y/n] (Esc cancels) ") -Color Cyan
+        $answer = Read-ConsoleLine
+        if ($null -eq $answer) { Out-UpgradeText '  Cancelled.' -Color DarkGray; return $false }
+        $a = $answer.Trim().ToLowerInvariant()
+        if ($a -eq '' -or $a -eq 'y' -or $a -eq 'yes') { return $true }
+        if ($a -eq 'n' -or $a -eq 'no') { Out-UpgradeText '  Cancelled.' -Color DarkGray; return $false }
+        Out-UpgradeText '  Answer y or n.' -Color Yellow
+    }
+}
+
+function Get-LauncherRepoPath {
+    $candidate = Join-Path (Split-Path -Parent $Repo) 'basalt-launcher'
+    if (Test-Path -LiteralPath $candidate -PathType Container) { return $candidate }
+    return $null
+}
+
+function Get-RepoUpgradeInfo {
+    # Fetch only the upstream's remote, then return the fresh ahead/behind
+    # state, or $null after reporting why the check could not run.
+    param([string]$Path, [string]$Label)
+    $state = Get-UpstreamState $Path
+    if ($null -ne $state.Reason) {
+        Out-UpgradeText "$Label ($Path): $($state.Reason)." -Color Yellow
+        return $null
+    }
+    $fetch = Invoke-Git $Path @('fetch', '--quiet', $state.Remote)
+    if ($fetch.Code -ne 0) {
+        Out-UpgradeText "${Label}: could not fetch $($state.Remote) (offline? check network). Skipping." -Color Yellow
+        return $null
+    }
+    return Get-UpstreamState $Path
+}
+
+function Show-UpgradeStatus {
+    # Print the ahead/behind state and, when behind, the new commits.
+    # Returns $true only when behind and not ahead (a fast-forward candidate).
+    param([string]$Label, $Info, [string]$Repo)
+    if ($Info.Behind -eq 0 -and $Info.Ahead -eq 0) {
+        Out-UpgradeText "$Label ($($Info.Branch)): up to date with $($Info.Upstream)." -Color Green
+        return $false
+    }
+    if ($Info.Behind -eq 0) {
+        Out-UpgradeText "$Label ($($Info.Branch)): ahead of $($Info.Upstream) by $($Info.Ahead) - nothing to pull." -Color Green
+        return $false
+    }
+    if ($Info.Ahead -gt 0) {
+        Out-UpgradeText "$Label ($($Info.Branch)): diverged from $($Info.Upstream) (ahead $($Info.Ahead), behind $($Info.Behind)) - not fast-forwarding." -Color Yellow
+        return $false
+    }
+    Out-UpgradeText "$Label ($($Info.Branch)): behind $($Info.Behind) on $($Info.Upstream):"
+    Show-CommitSummary $Repo $Info.Branch $Info.Upstream
+    return $true
+}
+
+function Invoke-LauncherUpgrade {
+    param([switch]$CheckOnly)
+    $path = Get-LauncherRepoPath
+    if ($null -eq $path) { Out-Dim 'Launcher: no basalt-launcher checkout beside the engine repo; skipping.'; return }
+    $info = Get-RepoUpgradeInfo $path 'Launcher'
+    if ($null -eq $info) { return }
+    if (-not (Show-UpgradeStatus 'Launcher' $info $path)) { return }
+    # Apply half (fast-forward + reinstall) lands in the next task.
+}
+
+function Invoke-EngineUpgrade {
+    param([switch]$CheckOnly)
+    $info = Get-RepoUpgradeInfo $Repo 'Engine'
+    if ($null -eq $info) { return }
+    if (-not (Show-UpgradeStatus 'Engine' $info $Repo)) { return }
+    # Apply half (fast-forward + rebuild hint) lands in the next task.
+}
+
+function Invoke-Upgrade {
+    param([switch]$CheckOnly)
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Fail 'basalt upgrade needs git on PATH.'
+    }
+    Invoke-LauncherUpgrade -CheckOnly:$CheckOnly
+    Invoke-EngineUpgrade -CheckOnly:$CheckOnly
+}
+
 function Show-Usage {
     param([object[]]$Profiles)
     function Row { param([string]$Cmd, [string]$Desc) if ($script:UseColor) { Out-Segment '  ' -Color DarkGray; Out-Segment $Cmd.PadRight(46) -Color Cyan; Out-Segment $Desc -Color DarkGray; Write-Host '' } else { Write-Output ("  {0}{1}" -f $Cmd.PadRight(46), $Desc) } }
@@ -780,6 +955,7 @@ function Show-Usage {
     Row 'basalt default [<model...> <context>]' 'show or set the default for start'
     Row 'basalt default <file>.json | --clear' 'set default by file name, or clear it'
     Row 'basalt list' 'list configs and pick one to run (Esc cancels)'
+    Row 'basalt upgrade [--check-only]' 'check for new commits, summarize, fast-forward if wanted'
     Row 'basalt help' 'show this help'
     Row 'basalt <engine args...>' 'pass through to bin\basalt.exe (serve, generate, --version, ...)'
     Out-Text ''
@@ -821,6 +997,7 @@ if ($firstLower -eq 'list' -or $firstLower -eq 'ls') {
         Fail 'Usage: basalt list [--pick]' @('Available configs:') + @(Get-ConfigLines @(Get-ConfigProfiles @(Get-ConfigEntries)))
     }
     $force = ($cli.Count -eq 2 -and @('--pick', '-p') -contains ([string]$cli[1]).ToLowerInvariant())
+    Show-RunningServerNote
     Show-ProfilePicker -Profiles @(Get-ConfigProfiles @(Get-ConfigEntries)) -Force:$force
     exit 0
 }
@@ -925,6 +1102,18 @@ if ($firstLower -eq 'status') {
         Fail 'Usage: basalt status'
     }
     Show-Status
+    exit 0
+}
+
+if ($firstLower -eq 'upgrade') {
+    if ($cli.Count -gt 2 -or ($cli.Count -eq 2 -and @('--check-only', '--help', '-h') -notcontains ([string]$cli[1]).ToLowerInvariant())) {
+        Fail 'Usage: basalt upgrade [--check-only]' @()
+    }
+    if ($cli.Count -eq 2 -and @('--help', '-h') -contains ([string]$cli[1]).ToLowerInvariant()) {
+        Show-Usage -Profiles @(Get-ConfigProfiles @(Get-ConfigEntries))
+        exit 0
+    }
+    Invoke-Upgrade -CheckOnly:($cli.Count -eq 2 -and ([string]$cli[1]).ToLowerInvariant() -eq '--check-only')
     exit 0
 }
 

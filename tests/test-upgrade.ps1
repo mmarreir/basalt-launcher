@@ -1,0 +1,116 @@
+# Smoke test for `basalt upgrade`: report-only checks against local bare
+# "remotes" (no network). Fixture: an engine checkout (branch ampere-sm86,
+# remote dunkman) with the launcher installed in tools\basalt, and a sibling
+# basalt-launcher repo (branch main, remote origin).
+# Run: powershell -NoProfile -File tests\test-upgrade.ps1
+$ErrorActionPreference = 'Stop'
+$LauncherRoot = Split-Path -Parent $PSScriptRoot
+$Root = Join-Path $env:TEMP ("basalt-launcher-upgrade-test\" + [guid]::NewGuid().ToString('N'))
+$failures = 0
+
+function Assert($Ok, $Name) {
+    if ($Ok) { Write-Host "PASS: $Name" } else { Write-Host "FAIL: $Name"; $script:failures++ }
+}
+
+function GitOut($Repo, [string[]]$Args) {
+    $out = & git -C $Repo @Args 2>&1
+    return ($out | ForEach-Object { [string]$_ }) -join "`n"
+}
+
+function New-GitRepo($Path, $Branch) {
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    & git init -q $Path
+    & git -C $Path symbolic-ref HEAD "refs/heads/$Branch"
+    & git -C $Path config user.email 'test@example.com'
+    & git -C $Path config user.name 'Upgrade Test'
+    Set-Content -LiteralPath (Join-Path $Path 'README.md') -Value "fixture $Branch" -Encoding UTF8
+    & git -C $Path add README.md
+    & git -C $Path commit -q -m 'initial commit'
+}
+
+function Push-SecondCommit($Bare, $Branch, $Message) {
+    $clone = Join-Path $env:TEMP ("basalt-upgrade-push-" + [guid]::NewGuid().ToString('N'))
+    & git clone -q -b $Branch $Bare $clone
+    Set-Content -LiteralPath (Join-Path $clone 'extra.txt') -Value $Message -Encoding UTF8
+    & git -C $clone add extra.txt
+    & git -C $clone commit -q -m $Message
+    & git -C $clone push -q origin $Branch
+    Remove-Item -LiteralPath $clone -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+try {
+    $engine = Join-Path $Root 'repo'
+    $launcher = Join-Path $Root 'basalt-launcher'
+    $originBare = Join-Path $Root 'origin.git'
+    $dunkmanBare = Join-Path $Root 'dunkman.git'
+    $installed = Join-Path $engine 'tools\basalt'
+
+    & git init -q --bare $originBare
+    & git init -q --bare $dunkmanBare
+
+    New-GitRepo $launcher 'main'
+    & git -C $launcher remote add origin $originBare
+    & git -C $launcher push -q -u origin main
+
+    New-GitRepo $engine 'ampere-sm86'
+    & git -C $engine remote add dunkman $dunkmanBare
+    & git -C $engine push -q -u dunkman ampere-sm86
+
+    New-Item -ItemType Directory -Path $installed -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $LauncherRoot 'basalt.ps1') -Destination (Join-Path $installed 'basalt.ps1') -Force
+
+    Push-SecondCommit $originBare 'main' 'launcher: new remote commit'
+    Push-SecondCommit $dunkmanBare 'ampere-sm86' 'engine: new remote commit'
+
+    $savedEnv = $env:BASALT_CONFIGS
+    $env:BASALT_CONFIGS = $null
+    function Invoke-Upgrade([string[]]$ExtraArgs) {
+        # The child may exit non-zero; keep its stderr from terminating this
+        # harness (EAP=Stop turns native stderr into a fatal error).
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $out = & powershell -NoProfile -File (Join-Path $installed 'basalt.ps1') upgrade @ExtraArgs 2>&1 } finally { $ErrorActionPreference = $prev }
+        return @{ Code = $LASTEXITCODE; Text = ($out -join "`n") }
+    }
+
+    # 1: check-only reports both repos, applies nothing
+    $headL = (& git -C $launcher rev-parse HEAD).Trim()
+    $headE = (& git -C $engine rev-parse HEAD).Trim()
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Code -eq 0) 'check-only exits 0'
+    Assert ($r.Text -match 'behind 1' -and $r.Text -match 'launcher: new remote commit' -and $r.Text -match 'engine: new remote commit') 'check-only summarizes both repos'
+    Assert ((& git -C $launcher rev-parse HEAD).Trim() -eq $headL -and (& git -C $engine rev-parse HEAD).Trim() -eq $headE) 'check-only applies nothing'
+
+    # 2: no upstream is reported, engine still checked
+    & git -C $launcher branch --unset-upstream main 2>$null
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'no upstream' -and $r.Text -match 'engine: new remote commit') 'no upstream reported, engine still checked'
+    & git -C $launcher branch --set-upstream-to=origin/main main 2>$null
+
+    # 3: fetch failure warns, other repo still reported
+    & git -C $launcher remote set-url origin (Join-Path $Root 'missing.git')
+    $r = Invoke-Upgrade @('--check-only')
+    Assert ($r.Code -eq 0 -and $r.Text -match 'fetch' -and $r.Text -match 'engine: new remote commit') 'fetch failure warns, engine still checked'
+    & git -C $launcher remote set-url origin $originBare
+
+    # 4: git missing from PATH exits 2 cleanly (launch via -File: exit codes
+    # do not propagate through -Command "& ...")
+    $emptyDir = Join-Path $Root 'empty-path'
+    New-Item -ItemType Directory -Path $emptyDir -Force | Out-Null
+    $psExe = (Get-Command powershell).Source
+    $savedPath = $env:Path
+    try {
+        $env:Path = $emptyDir
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { $out = & $psExe -NoProfile -File (Join-Path $installed 'basalt.ps1') upgrade --check-only 2>&1 } finally { $ErrorActionPreference = $prev }
+    } finally { $env:Path = $savedPath }
+    Assert ($LASTEXITCODE -eq 2 -and ($out -join "`n") -match 'git') 'git missing exits 2 with a git message'
+
+    $env:BASALT_CONFIGS = $savedEnv
+} finally {
+    Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($failures -gt 0) { Write-Host "$failures assertion(s) failed"; exit 1 }
+Write-Host 'All upgrade assertions passed'
+exit 0
