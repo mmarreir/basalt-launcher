@@ -24,8 +24,12 @@ $FallbackPort = 8080
 $script:UseColor = (-not [Console]::IsOutputRedirected) -and (-not $env:NO_COLOR)
 
 function Out-Text {
+    # The single display seam: always Write-Host, never Write-Output, so a
+    # caller may safely capture a function's return value - an
+    # `if (-not (Show-UpgradeStatus ...))` or an assignment would swallow
+    # Write-Output and hide the message. Display-only; returns nothing.
     param([string]$Text = '', [string]$Color = '')
-    if ($script:UseColor -and $Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Output $Text }
+    if ($script:UseColor -and $Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
 }
 function Out-Header { param([string]$Text) Out-Text $Text -Color Cyan }
 function Out-Success { param([string]$Text) Out-Text $Text -Color Green }
@@ -93,12 +97,20 @@ function Format-Context {
     return [string]$Tokens
 }
 
+function Format-ModelName {
+    # One display name for a config entry: model key, plus 'uncensored' and
+    # the pack when set, plus 'gpu<N>' when -IncludeGpu and a gpu is set.
+    param($Entry, [switch]$IncludeGpu)
+    $name = $Entry.ModelKey
+    if ($Entry.PSObject.Properties['Uncensored'] -and $Entry.Uncensored) { $name += ' uncensored' }
+    if ($Entry.PSObject.Properties['Pack'] -and $Entry.Pack) { $name += " $($Entry.Pack)" }
+    if ($IncludeGpu -and $Entry.Gpu -ne '') { $name += " gpu$($Entry.Gpu)" }
+    return $name
+}
+
 function Format-ConfigLabel {
     param($Entry)
-    $label = $Entry.ModelKey
-    if ($Entry.PSObject.Properties['Uncensored'] -and $Entry.Uncensored) { $label += ' uncensored' }
-    if ($Entry.PSObject.Properties['Pack'] -and $Entry.Pack) { $label += " $($Entry.Pack)" }
-    return ("{0} {1}" -f $label, (Format-Context $Entry.Context))
+    return ("{0} {1}" -f (Format-ModelName $Entry), (Format-Context $Entry.Context))
 }
 
 # The pack (quantisation) part of a model filename stem: its last '-'-segment,
@@ -258,11 +270,7 @@ function Format-ProfileLabel {
     param($Profile)
     $parts = @()
     for ($i = 0; $i -lt $Profile.Entries.Count; $i++) {
-        $e = $Profile.Entries[$i]
-        $name = $e.ModelKey
-        if ($e.PSObject.Properties['Uncensored'] -and $e.Uncensored) { $name += ' uncensored' }
-        if ($e.PSObject.Properties['Pack'] -and $e.Pack) { $name += " $($e.Pack)" }
-        $parts += if ($e.Gpu -ne '') { "$name gpu$($e.Gpu)" } else { $name }
+        $parts += Format-ModelName $Profile.Entries[$i] -IncludeGpu
     }
     $ctx = if ($null -ne $Profile.Context) { " $(Format-Context $Profile.Context)" } else { '' }
     return (($parts -join ' + ') + $ctx)
@@ -308,11 +316,7 @@ function Show-ConfigProfiles {
             Out-Segment 'basalt ' -Color Cyan
             $parts = @()
             for ($i = 0; $i -lt $p.Entries.Count; $i++) {
-                $e = $p.Entries[$i]
-                $name = $e.ModelKey
-                if ($e.PSObject.Properties['Uncensored'] -and $e.Uncensored) { $name += ' uncensored' }
-                if ($e.PSObject.Properties['Pack'] -and $e.Pack) { $name += " $($e.Pack)" }
-                if ($e.Gpu -ne '') { $parts += "$name gpu$($e.Gpu)" } else { $parts += $name }
+                $parts += Format-ModelName $p.Entries[$i] -IncludeGpu
             }
             Out-Segment ($parts -join ' + ') -Color White
             if ($null -ne $p.Context) { Out-Segment (" $(Format-Context $p.Context)") -Color Green }
@@ -320,7 +324,7 @@ function Show-ConfigProfiles {
             Write-Host ''
         } else {
             $suffix = if ($p.FileName -ieq $defaultFile) { '  [default]' } else { '' }
-            Write-Output ("{0}{1}{2}" -f $num, $label, $suffix)
+            Out-Text ("{0}{1}{2}" -f $num, $label, $suffix)
         }
         $stems = @($p.Entries | ForEach-Object { $_.ModelStem }) -join ' + '
         $ctxText = if ($null -ne $p.Context) { $p.Context.ToString('N0') + ' tokens' } else { (@($p.Contexts | ForEach-Object { $_.ToString('N0') }) -join ', ') + ' tokens' }
@@ -746,9 +750,9 @@ function Show-Status {
         Out-Segment '  Health: ' -Color DarkGray; Out-Segment $healthText -Color $healthColor; Out-Segment $detail -Color DarkGray; Write-Host ''
         Out-Segment '  Log:    ' -Color DarkGray; Out-Segment ([string]$state.log) -Color White; Write-Host ''
     } else {
-        Write-Output ("  Config: {0}{1}" -f $state.config, $label)
-        Write-Output ("  Health: {0}{1}" -f $healthText, $detail)
-        Write-Output ("  Log:    {0}" -f $state.log)
+        Out-Text ("  Config: {0}{1}" -f $state.config, $label)
+        Out-Text ("  Health: {0}{1}" -f $healthText, $detail)
+        Out-Text ("  Log:    {0}" -f $state.log)
     }
 }
 
@@ -797,14 +801,6 @@ function Invoke-Engine {
 
 # --- basalt upgrade: check for new commits, summarize, ask, fast-forward ---
 
-function Out-UpgradeText {
-    # Display-only for the upgrade section: Write-Host, never Write-Output,
-    # so callers may safely capture a function's return value (an
-    # `if (-not (Show-UpgradeStatus ...))` would swallow Write-Output).
-    param([string]$Text, [string]$Color = '')
-    if ($script:UseColor -and $Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
-}
-
 function Invoke-Git {
     # Run git in $Repo; never throws on a non-zero exit - the caller reads Code.
     # EAP=Stop would turn git's stderr into a terminating error even under
@@ -852,8 +848,8 @@ function Show-CommitSummary {
     param([string]$Repo, [string]$From, [string]$To, [int]$Cap = 20)
     $log = Invoke-Git $Repo @('log', '--reverse', '--format=%h %s', "$From..$To")
     $lines = @($log.Output)
-    foreach ($line in @($lines | Select-Object -First $Cap)) { Out-UpgradeText "  $line" }
-    if ($lines.Count -gt $Cap) { Out-UpgradeText "  ... and $($lines.Count - $Cap) more" -Color DarkGray }
+    foreach ($line in @($lines | Select-Object -First $Cap)) { Out-Text "  $line" }
+    if ($lines.Count -gt $Cap) { Out-Text "  ... and $($lines.Count - $Cap) more" -Color DarkGray }
     return $lines.Count
 }
 
@@ -861,14 +857,14 @@ function Confirm-Upgrade {
     # Yes/no prompt over Read-ConsoleLine; empty means yes, Esc/null means no.
     param([string]$Question)
     while ($true) {
-        Out-UpgradeText ''
+        Out-Text ''
         Out-Segment ("  $Question [Y/n] (Esc cancels) ") -Color Cyan
         $answer = Read-ConsoleLine
-        if ($null -eq $answer) { Out-UpgradeText '  Cancelled.' -Color DarkGray; return $false }
+        if ($null -eq $answer) { Out-Text '  Cancelled.' -Color DarkGray; return $false }
         $a = $answer.Trim().ToLowerInvariant()
         if ($a -eq '' -or $a -eq 'y' -or $a -eq 'yes') { return $true }
-        if ($a -eq 'n' -or $a -eq 'no') { Out-UpgradeText '  Cancelled.' -Color DarkGray; return $false }
-        Out-UpgradeText '  Answer y or n.' -Color Yellow
+        if ($a -eq 'n' -or $a -eq 'no') { Out-Text '  Cancelled.' -Color DarkGray; return $false }
+        Out-Text '  Answer y or n.' -Color Yellow
     }
 }
 
@@ -884,17 +880,17 @@ function Get-RepoUpgradeInfo {
     param([string]$Path, [string]$Label)
     $state = Get-UpstreamState $Path
     if ($null -ne $state.Reason) {
-        Out-UpgradeText "$Label ($Path): $($state.Reason)." -Color Yellow
+        Out-Text "$Label ($Path): $($state.Reason)." -Color Yellow
         return $null
     }
     $fetch = Invoke-Git $Path @('fetch', '--quiet', $state.Remote)
     if ($fetch.Code -ne 0) {
-        Out-UpgradeText "${Label}: could not fetch $($state.Remote) (offline? check network). Skipping." -Color Yellow
+        Out-Text "${Label}: could not fetch $($state.Remote) (offline? check network). Skipping." -Color Yellow
         return $null
     }
     $fresh = Get-UpstreamState $Path
     if ($null -ne $fresh.Reason) {
-        Out-UpgradeText "$Label ($Path): $($fresh.Reason) after fetching $($state.Remote)." -Color Yellow
+        Out-Text "$Label ($Path): $($fresh.Reason) after fetching $($state.Remote)." -Color Yellow
         return $null
     }
     return $fresh
@@ -905,18 +901,18 @@ function Show-UpgradeStatus {
     # Returns $true only when behind and not ahead (a fast-forward candidate).
     param([string]$Label, $Info, [string]$Repo)
     if ($Info.Behind -eq 0 -and $Info.Ahead -eq 0) {
-        Out-UpgradeText "$Label ($($Info.Branch)): up to date with $($Info.Upstream)." -Color Green
+        Out-Text "$Label ($($Info.Branch)): up to date with $($Info.Upstream)." -Color Green
         return $false
     }
     if ($Info.Behind -eq 0) {
-        Out-UpgradeText "$Label ($($Info.Branch)): ahead of $($Info.Upstream) by $($Info.Ahead) - nothing to pull." -Color Green
+        Out-Text "$Label ($($Info.Branch)): ahead of $($Info.Upstream) by $($Info.Ahead) - nothing to pull." -Color Green
         return $false
     }
     if ($Info.Ahead -gt 0) {
-        Out-UpgradeText "$Label ($($Info.Branch)): diverged from $($Info.Upstream) (ahead $($Info.Ahead), behind $($Info.Behind)) - not fast-forwarding." -Color Yellow
+        Out-Text "$Label ($($Info.Branch)): diverged from $($Info.Upstream) (ahead $($Info.Ahead), behind $($Info.Behind)) - not fast-forwarding." -Color Yellow
         return $false
     }
-    Out-UpgradeText "$Label ($($Info.Branch)): behind $($Info.Behind) on $($Info.Upstream):"
+    Out-Text "$Label ($($Info.Branch)): behind $($Info.Behind) on $($Info.Upstream):"
     Show-CommitSummary $Repo $Info.Branch $Info.Upstream
     return $true
 }
@@ -926,7 +922,7 @@ function Invoke-FastForward {
     param([string]$Repo, [string]$Upstream)
     $r = Invoke-Git $Repo @('merge', '--ff-only', $Upstream)
     if ($r.Code -ne 0) {
-        Out-UpgradeText "  Fast-forward failed for $Repo; leaving it as-is." -Color Yellow
+        Out-Text "  Fast-forward failed for $Repo; leaving it as-is." -Color Yellow
         return $false
     }
     return $true
@@ -965,15 +961,15 @@ function Install-LauncherFromRepo {
 function Invoke-LauncherUpgrade {
     param([switch]$CheckOnly)
     $path = Get-LauncherRepoPath
-    if ($null -eq $path) { Out-UpgradeText 'Launcher: no basalt-launcher checkout beside the engine repo; skipping.' -Color DarkGray; return }
+    if ($null -eq $path) { Out-Text 'Launcher: no basalt-launcher checkout beside the engine repo; skipping.' -Color DarkGray; return }
     $info = Get-RepoUpgradeInfo $path 'Launcher'
     $reinstalled = $false
     if ($null -ne $info -and (Show-UpgradeStatus 'Launcher' $info $path) -and -not $CheckOnly) {
         if (-not (Test-CleanTree $path)) {
-            Out-UpgradeText '  Launcher working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
+            Out-Text '  Launcher working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
         } elseif (Confirm-Upgrade "Fast-forward $path ($($info.Branch)) to $($info.Upstream) ($($info.Behind) new commits)?") {
             if (Invoke-FastForward $path $info.Upstream) {
-                Out-UpgradeText "  Launcher fast-forwarded to $($info.Upstream); reinstalling the installed launcher."
+                Out-Text "  Launcher fast-forwarded to $($info.Upstream); reinstalling the installed launcher."
                 Install-LauncherFromRepo
                 $reinstalled = $true
             }
@@ -982,7 +978,7 @@ function Invoke-LauncherUpgrade {
     # Drift check always runs, unless the fast-forward just reinstalled.
     if (-not $reinstalled -and (Test-LauncherDrift)) {
         if ($CheckOnly) {
-            Out-UpgradeText '  Installed launcher differs from the repo (run without --check-only to reinstall).' -Color Yellow
+            Out-Text '  Installed launcher differs from the repo (run without --check-only to reinstall).' -Color Yellow
         } elseif (Confirm-Upgrade 'Installed launcher differs from the repo. Reinstall basalt.ps1 and basalt.cmd from the repo?') {
             Install-LauncherFromRepo
         }
@@ -997,7 +993,7 @@ function Get-RebuildNeeded {
         if ($p -match '^(src|include|cmake)/' -or $p -eq 'CMakeLists.txt') { return 'rebuild' }
     }
     foreach ($p in $ChangedPaths) {
-        if ($p.StartsWith('serve/')) { return 'restart' }
+        if ($p -match '^serve/') { return 'restart' }
     }
     return 'none'
 }
@@ -1022,53 +1018,66 @@ function Get-VsDevCmdPath {
     return $null
 }
 
-function Get-RebuildCommands {
-    # Print the copy-pasteable rebuild block: cd, VS environment, configure
-    # (from build/CMakeCache.txt when present), build, then restart hints.
+function Get-ConfigureFlags {
+    # Configure flags for the rebuild block: from build/CMakeCache.txt when
+    # present, else the defaults (Release, sm_86, all models).
     param([string]$Repo)
-    Out-UpgradeText ''
-    Out-UpgradeText 'Rebuild needed:'
-    Out-UpgradeText "  cd $Repo"
-    $vs = Get-VsDevCmdPath
-    if ($null -ne $vs) {
-        Out-UpgradeText ('  $vs = "' + $vs + '"')
-        Out-UpgradeText '  cmd /c "`"$vs`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {'
-        Out-UpgradeText '      if ($_ -match ''^([^=]+)=(.*)$'') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }'
-        Out-UpgradeText '  }'
-    } else {
-        Out-UpgradeText '  (open a Developer PowerShell for VS 2022 instead - Ninja needs the Visual Studio environment)'
-    }
-    $buildType = 'Release'; $cc = '86'; $models = 'all'
+    $flags = @{ BuildType = 'Release'; Cc = '86'; Models = 'all' }
     $cache = Join-Path $Repo 'build\CMakeCache.txt'
     if (Test-Path -LiteralPath $cache -PathType Leaf) {
         $text = Get-Content -LiteralPath $cache -Raw
-        if ($text -match '(?m)^CMAKE_BUILD_TYPE:[^=]*=(.+)$') { $buildType = $Matches[1].Trim() }
-        if ($text -match '(?m)^CMAKE_CUDA_ARCHITECTURES:[^=]*=(.+)$') { $cc = $Matches[1].Trim() }
-        if ($text -match '(?m)^BASALT_MODELS:[^=]*=(.+)$') { $models = $Matches[1].Trim() }
+        if ($text -match '(?m)^CMAKE_BUILD_TYPE:[^=]*=(.+)$') { $flags.BuildType = $Matches[1].Trim() }
+        if ($text -match '(?m)^CMAKE_CUDA_ARCHITECTURES:[^=]*=(.+)$') { $flags.Cc = $Matches[1].Trim() }
+        if ($text -match '(?m)^BASALT_MODELS:[^=]*=(.+)$') { $flags.Models = $Matches[1].Trim() }
     }
-    Out-UpgradeText "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=$buildType -DCMAKE_CUDA_ARCHITECTURES=$cc `"-DBASALT_MODELS=$models`""
-    Out-UpgradeText "  cmake --build build -j$(Get-BuildJobCount)"
-    Out-UpgradeText '  (stop the server first - Windows locks bin\basalt.exe while it is running)'
+    return $flags
+}
+
+function Get-RebuildLines {
+    # The copy-pasteable rebuild block as lines (cd, VS environment,
+    # configure, build, restart hints), so callers and tests can inspect
+    # it without capturing display output.
+    param([string]$Repo)
+    $lines = @('', 'Rebuild needed:', "  cd $Repo")
+    $vs = Get-VsDevCmdPath
+    if ($null -ne $vs) {
+        $lines += '  $vs = "' + $vs + '"'
+        $lines += '  cmd /c "`"$vs`" -arch=amd64 -host_arch=amd64 >nul && set" | ForEach-Object {'
+        $lines += '      if ($_ -match ''^([^=]+)=(.*)$'') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }'
+        $lines += '  }'
+    } else {
+        $lines += '  (open a Developer PowerShell for VS 2022 instead - Ninja needs the Visual Studio environment)'
+    }
+    $flags = Get-ConfigureFlags $Repo
+    $lines += "  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=$($flags.BuildType) -DCMAKE_CUDA_ARCHITECTURES=$($flags.Cc) `"-DBASALT_MODELS=$($flags.Models)`""
+    $lines += "  cmake --build build -j$(Get-BuildJobCount)"
+    $lines += '  (stop the server first - Windows locks bin\basalt.exe while it is running)'
     if (Test-Path -LiteralPath $ServerFile -PathType Leaf) {
         try {
             $state = Get-Content -LiteralPath $ServerFile -Raw | ConvertFrom-Json
             $file = Split-Path -Leaf ([string]$state.config)
             if ($file) {
-                Out-UpgradeText '  Restart with the previous config:'
-                Out-UpgradeText '  basalt stop'
-                Out-UpgradeText "  basalt default $file"
-                Out-UpgradeText '  basalt start'
+                $lines += '  Restart with the previous config:'
+                $lines += '  basalt stop'
+                $lines += "  basalt default $file"
+                $lines += '  basalt start'
             }
         } catch { }
     }
+    return $lines
+}
+
+function Get-RebuildCommands {
+    param([string]$Repo)
+    foreach ($line in (Get-RebuildLines $Repo)) { Out-Text $line }
 }
 
 function Show-EngineUpgradeHint {
     param([string]$Need)
     switch ($Need) {
         'rebuild' { Get-RebuildCommands $Repo }
-        'restart' { Out-UpgradeText '  No rebuild needed - restart the server to pick up the Python-side changes.' -Color Yellow }
-        default { Out-UpgradeText '  No rebuild or restart needed.' -Color Green }
+        'restart' { Out-Text '  No rebuild needed - restart the server to pick up the Python-side changes.' -Color Yellow }
+        default { Out-Text '  No rebuild or restart needed.' -Color Green }
     }
 }
 
@@ -1081,7 +1090,7 @@ function Invoke-EngineUpgrade {
     $need = Get-RebuildNeeded @((Invoke-Git $Repo @('diff', '--name-only', "$old..$($info.Upstream)")).Output)
     if ($CheckOnly) { Show-EngineUpgradeHint $need; return }
     if (-not (Test-CleanTree $Repo)) {
-        Out-UpgradeText '  Engine working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
+        Out-Text '  Engine working tree is dirty - commit or stash first; not fast-forwarding.' -Color Yellow
         Show-EngineUpgradeHint $need
         return
     }
@@ -1101,7 +1110,7 @@ function Invoke-Upgrade {
 
 function Show-Usage {
     param([object[]]$Profiles)
-    function Row { param([string]$Cmd, [string]$Desc) if ($script:UseColor) { Out-Segment '  ' -Color DarkGray; Out-Segment $Cmd.PadRight(46) -Color Cyan; Out-Segment $Desc -Color DarkGray; Write-Host '' } else { Write-Output ("  {0}{1}" -f $Cmd.PadRight(46), $Desc) } }
+    function Row { param([string]$Cmd, [string]$Desc) if ($script:UseColor) { Out-Segment '  ' -Color DarkGray; Out-Segment $Cmd.PadRight(46) -Color Cyan; Out-Segment $Desc -Color DarkGray; Write-Host '' } else { Out-Text ("  {0}{1}" -f $Cmd.PadRight(46), $Desc) } }
     Out-Header 'Basalt launcher'
     Out-Dim 'Pick a config by model + context, or start the saved default.'
     Out-Text ''
@@ -1143,6 +1152,9 @@ function Show-Usage {
     Show-ConfigProfiles -Profiles $Profiles
 }
 
+# Dispatch only when run as a script; dot-sourcing (`. .\basalt.ps1`) loads
+# the functions for tests without running a command.
+if ($MyInvocation.InvocationName -ne '.') {
 $cli = @($args)
 if ($cli.Count -eq 0) {
     Show-Usage -Profiles @(Get-ConfigProfiles @(Get-ConfigEntries))
@@ -1295,3 +1307,4 @@ $rest = @()
 if ($cli.Count -gt $ctxIdx + 1) { $rest = @($cli[($ctxIdx + 1)..($cli.Count - 1)]) }
 $argList = @('serve', '--config', $target.FullName) + @($rest)
 Invoke-Engine ([string[]]$argList)
+}
